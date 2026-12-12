@@ -13,6 +13,9 @@ inputs:
   expected-sha:
     description: Optional full repository commit required in every nuspec.
     default: ''
+  expected-symbol-ids:
+    description: Optional complete comma-separated symbol inventory.
+    default: ''
   expected-ids:
     description: Optional exact comma-separated package ID set.
     default: ''
@@ -23,6 +26,9 @@ outputs:
   manifest:
     description: SHA-512 fingerprint of ordered IDs, normalized versions and original file SHA-512 digests.
     value: ${{ steps.validate.outputs.manifest }}
+  symbols:
+    description: Locally validated symbol packages for independent submission.
+    value: ${{ steps.validate.outputs.symbols }}
   missing:
     description: JSON array of absent packages with original paths and SHA-256 digests.
     value: ${{ steps.validate.outputs.missing }}
@@ -83,6 +89,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         EXPECTED_MANIFEST: ${{ inputs.expected-manifest }}
         EXPECTED_SHA: ${{ inputs.expected-sha }}
+        EXPECTED_SYMBOL_IDS: ${{ inputs.expected-symbol-ids }}
         EXPECTED_IDS: ${{ inputs.expected-ids }}
         REQUIRE_ALL: ${{ inputs.require-all }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}

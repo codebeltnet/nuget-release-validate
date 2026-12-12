@@ -3,6 +3,8 @@
 #:package System.Security.Cryptography.Pkcs@10.0.16
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -55,7 +57,23 @@ internal static class Program
             if (ids.Count == 0 || (expected.Length > 0 && !ids.SetEquals(expected.Split(',', StringSplitOptions.TrimEntries))))
                 throw new InvalidDataException("Empty or unexpected NuGet package inventory.");
 
-            var manifest = string.Join("\n", packages.OrderBy(p => p.Id, StringComparer.Ordinal)
+            var symbols = Directory.EnumerateFiles(packageDirectory, "*", SearchOption.AllDirectories)
+                .Where(path => path.EndsWith(".snupkg", StringComparison.OrdinalIgnoreCase))
+                .Order(StringComparer.Ordinal).Select(ReadPackage).ToArray();
+            var symbolIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var symbol in symbols)
+            {
+                var primary = packages.SingleOrDefault(p => p.Id.Equals(symbol.Id, StringComparison.OrdinalIgnoreCase));
+                if (!symbolIds.Add(symbol.Id) || primary == null || symbol.Commit != primary.Commit
+                    || !symbol.Version.Equals(primary.Version, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Unmatched symbol package: {symbol.Id}");
+                ValidateSymbols(primary, symbol);
+                Console.WriteLine(JsonSerializer.Serialize(new { symbol, state = "Validated locally" }));
+            }
+            var expectedSymbols = Environment.GetEnvironmentVariable("EXPECTED_SYMBOL_IDS");
+            if (!string.IsNullOrEmpty(expectedSymbols) && !symbolIds.SetEquals(expectedSymbols.Split(',', StringSplitOptions.TrimEntries)))
+                throw new InvalidDataException("Unexpected symbol package inventory.");
+            var manifest = string.Join("\n", packages.Concat(symbols).OrderBy(p => p.Id, StringComparer.Ordinal)
                 .Select(p => $"{p.Id} {p.Version} {p.Sha512}"));
             var fingerprint = Convert.ToHexString(SHA512.HashData(Encoding.UTF8.GetBytes(manifest)));
             var expectedManifest = Environment.GetEnvironmentVariable("EXPECTED_MANIFEST");
@@ -92,13 +110,39 @@ internal static class Program
             var missing = results.Where(r => r.state == nameof(State.Absent)).Select(r => r.package).ToArray();
             if (results.Any(r => r.state is nameof(State.Conflicting) or nameof(State.Indeterminate)) || (final && missing.Length > 0))
                 throw new InvalidDataException("Registry conflict, indeterminate evidence or incomplete final verification. Recover the original artifact.");
-            WriteOutputs(results.Length, missing.Length, results.Length - missing.Length, JsonSerializer.Serialize(missing), fingerprint);
+            WriteOutputs(results.Length, missing.Length, results.Length - missing.Length, JsonSerializer.Serialize(missing), fingerprint, JsonSerializer.Serialize(symbols));
             return 0;
         }
         catch (Exception exception)
         {
             Console.Error.WriteLine($"Validation failed (conflicting or indeterminate evidence): {exception}");
             return 1;
+        }
+    }
+
+    private static void ValidateSymbols(Package primary, Package symbol)
+    {
+        using var binaries = new PackageArchiveReader(primary.Path);
+        using var archive = new PackageArchiveReader(symbol.Path);
+        var pdbs = archive.GetFiles().Where(f => f.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (pdbs.Length == 0 || !archive.NuspecReader.GetPackageTypes().Any(t => t.Name == "SymbolsPackage"))
+            throw new InvalidDataException($"Invalid symbol package: {symbol.Id}");
+        foreach (var pdb in pdbs)
+        {
+            using var data = archive.GetStream(pdb);
+            using var buffer = new MemoryStream();
+            data.CopyTo(buffer);
+            buffer.Position = 0;
+            using var provider = MetadataReaderProvider.FromPortablePdbStream(buffer);
+            var id = new BlobContentId(provider.GetMetadataReader().DebugMetadataHeader!.Id);
+            using var binary = binaries.GetStream(Path.ChangeExtension(pdb, ".dll"));
+            using var image = new MemoryStream();
+            binary.CopyTo(image);
+            image.Position = 0;
+            using var pe = new PEReader(image);
+            if (!pe.ReadDebugDirectory().Any(entry => entry.Type == DebugDirectoryEntryType.CodeView
+                && entry.Stamp == id.Stamp && pe.ReadCodeViewDebugDirectoryData(entry).Guid == id.Guid))
+                throw new InvalidDataException($"PDB does not match {primary.Id}: {pdb}");
         }
     }
 
@@ -167,7 +211,7 @@ internal static class Program
     private sealed record Package(string Path, string Id, string Version, string? Commit, string Sha256, string Sha512, string ContentHash);
     private enum State { Absent, Identical, Conflicting, Indeterminate }
 
-    private static void WriteOutputs(int packageCount, int newPackageCount, int identicalPackageCount, string missing, string fingerprint)
+    private static void WriteOutputs(int packageCount, int newPackageCount, int identicalPackageCount, string missing, string fingerprint, string symbols)
     {
         var outputPath = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
         if (string.IsNullOrWhiteSpace(outputPath))
@@ -175,7 +219,7 @@ internal static class Program
             throw new InvalidDataException("GITHUB_OUTPUT is not available; validation must run from a GitHub Action.");
         }
 
-        var output = new StringBuilder().AppendLine($"missing={missing}").AppendLine($"manifest={fingerprint}")
+        var output = new StringBuilder().AppendLine($"symbols={symbols}").AppendLine($"missing={missing}").AppendLine($"manifest={fingerprint}")
             .AppendLine($"package-count={packageCount}")
             .AppendLine($"new-package-count={newPackageCount}")
             .AppendLine($"identical-package-count={identicalPackageCount}")

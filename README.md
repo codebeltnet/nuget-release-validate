@@ -74,3 +74,5 @@ This project is licensed under the MIT License - see the [LICENSE](../LICENSE) f
 > [!TIP]
 > To learn more about the Codebelt experience and offerings, visit our [organization page](https://github.com/codebeltnet) on GitHub.
 Pass the manifest output as expected-manifest after approval. It binds sorted package IDs, normalized versions and the SHA-512 of each original file, independently of the transport digest.
+
+Symbol packages are validated locally before the first write. Each .snupkg must declare SymbolsPackage and match a primary ID, normalized version and revision. Portable PDB IDs must match the corresponding DLL CodeView records. Supply expected-symbol-ids to reject missing symbol archives. The manifest includes both file types. The symbols output is a submission list, never a registry comparison.

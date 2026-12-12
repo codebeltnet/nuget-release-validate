@@ -1,5 +1,5 @@
 name: Validate NuGet Release Packages from Codebelt
-description: An opinionated action that validates packed NuGet versions and confirms that any existing package bytes on nuget.org are identical.
+description: An opinionated action that validates packed NuGet versions and confirms that any existing package contents on nuget.org are identical.
 inputs:
   package-directory:
     description: Directory containing the packed .nupkg files.
@@ -7,7 +7,19 @@ inputs:
   version:
     description: Human-selected SemVer release version without the v prefix.
     required: true
+  expected-sha:
+    description: Optional full repository commit required in every nuspec.
+    default: ''
+  expected-ids:
+    description: Optional exact comma-separated package ID set.
+    default: ''
+  require-all:
+    description: Require every package to be visible with matching content.
+    default: 'false'
 outputs:
+  missing:
+    description: JSON array of absent packages with original paths and SHA-256 digests.
+    value: ${{ steps.validate.outputs.missing }}
   package-count:
     description: Number of packages validated.
     value: ${{ steps.validate.outputs.package-count }}
@@ -15,7 +27,7 @@ outputs:
     description: Number of package versions not yet present on NuGet.
     value: ${{ steps.validate.outputs.new-package-count }}
   identical-package-count:
-    description: Number of already-published package versions with matching SHA-512 content.
+    description: Number of already-published package versions with matching signature-aware content.
     value: ${{ steps.validate.outputs.identical-package-count }}
 runs:
   using: composite
@@ -63,6 +75,9 @@ runs:
       shell: pwsh
       env:
         ACTION_PATH: ${{ github.action_path }}
+        EXPECTED_SHA: ${{ inputs.expected-sha }}
+        EXPECTED_IDS: ${{ inputs.expected-ids }}
+        REQUIRE_ALL: ${{ inputs.require-all }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         RELEASE_VERSION: ${{ inputs.version }}
       run: |

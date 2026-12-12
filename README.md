@@ -1,6 +1,6 @@
 # Validate NuGet Release Packages from Codebelt
 
-Validates packed `.nupkg` files against the requested release version and confirms that any already-published package bytes on nuget.org are identical. This keeps partial-release retries safe while preserving NuGet's immutable version contract.
+Validates packed `.nupkg` files against the requested release version and confirms that any already-published package contents on nuget.org are identical. This keeps partial-release retries safe while preserving NuGet's immutable version contract.
 
 > This action is part of the Codebelt umbrella and ensures a consistent way of:
 >
@@ -39,11 +39,17 @@ outputs:
   package-count:
   # Number of package versions not yet present on nuget.org.
   new-package-count:
-  # Number of already-published package versions with matching SHA-512 content.
+  # Number of already-published package versions with matching signature-aware content.
   identical-package-count:
 ```
 
 The composite action uses PowerShell Core and a .NET 10 file-based app, so it runs on Linux, Windows, and macOS. It requires the .NET 10 SDK or newer, network access to the NuGet v3 flat-container endpoint, and a directory containing the packages to validate. When the SDK is missing, the action fails immediately with an explicit diagnostic. A preceding `codebeltnet/install-dotnet` or `actions/setup-dotnet` step satisfies the SDK prerequisite. It does not publish packages.
+
+## Reconciliation
+
+Supply `expected-ids` (comma separated) and `expected-sha` (full Git SHA) to bind the complete inventory and nuspec repository commits. Duplicate IDs fail. Versions use NuGet normalization. The `missing` JSON output contains only absent packages. Set `require-all: true` after publication. Transient errors and final absence get six attempts with 2, 4, 8, 16 and 32 second delays, bounded by the job timeout.
+
+The V3 service index selects PackageBaseAddress. Explicit HTTP checks preserve the difference between a 404 and unavailable evidence that a cache or a nullable lookup could obscure. A listed version with missing bytes is indeterminate. Conflicts and indeterminate results fail closed. Logs record the original file SHA-256 separately from NuGet.Packaging PackageArchiveReader.GetContentHash (SHA-512 excluding package signatures). Neither verifies signer trust or assembly strong names. The Actions artifact digest covers a separate transport archive.
 
 ## Examples
 

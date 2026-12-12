@@ -7,6 +7,9 @@ inputs:
   version:
     description: Human-selected SemVer release version without the v prefix.
     required: true
+  expected-manifest:
+    description: Optional SHA-512 fingerprint of the original package inventory.
+    default: ''
   expected-sha:
     description: Optional full repository commit required in every nuspec.
     default: ''
@@ -17,6 +20,9 @@ inputs:
     description: Require every package to be visible with matching content.
     default: 'false'
 outputs:
+  manifest:
+    description: SHA-512 fingerprint of ordered IDs, normalized versions and original file SHA-512 digests.
+    value: ${{ steps.validate.outputs.manifest }}
   missing:
     description: JSON array of absent packages with original paths and SHA-256 digests.
     value: ${{ steps.validate.outputs.missing }}
@@ -75,6 +81,7 @@ runs:
       shell: pwsh
       env:
         ACTION_PATH: ${{ github.action_path }}
+        EXPECTED_MANIFEST: ${{ inputs.expected-manifest }}
         EXPECTED_SHA: ${{ inputs.expected-sha }}
         EXPECTED_IDS: ${{ inputs.expected-ids }}
         REQUIRE_ALL: ${{ inputs.require-all }}

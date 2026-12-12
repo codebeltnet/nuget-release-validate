@@ -55,6 +55,13 @@ internal static class Program
             if (ids.Count == 0 || (expected.Length > 0 && !ids.SetEquals(expected.Split(',', StringSplitOptions.TrimEntries))))
                 throw new InvalidDataException("Empty or unexpected NuGet package inventory.");
 
+            var manifest = string.Join("\n", packages.OrderBy(p => p.Id, StringComparer.Ordinal)
+                .Select(p => $"{p.Id} {p.Version} {p.Sha512}"));
+            var fingerprint = Convert.ToHexString(SHA512.HashData(Encoding.UTF8.GetBytes(manifest)));
+            var expectedManifest = Environment.GetEnvironmentVariable("EXPECTED_MANIFEST");
+            if (!string.IsNullOrEmpty(expectedManifest) && fingerprint != expectedManifest)
+                throw new InvalidDataException("Original package inventory or file digests changed.");
+
             var address = await RetryAsync(async () =>
             {
                 var index = await HttpClient.GetFromJsonAsync<JsonElement>("https://api.nuget.org/v3/index.json");
@@ -85,7 +92,7 @@ internal static class Program
             var missing = results.Where(r => r.state == nameof(State.Absent)).Select(r => r.package).ToArray();
             if (results.Any(r => r.state is nameof(State.Conflicting) or nameof(State.Indeterminate)) || (final && missing.Length > 0))
                 throw new InvalidDataException("Registry conflict, indeterminate evidence or incomplete final verification. Recover the original artifact.");
-            WriteOutputs(results.Length, missing.Length, results.Length - missing.Length, JsonSerializer.Serialize(missing));
+            WriteOutputs(results.Length, missing.Length, results.Length - missing.Length, JsonSerializer.Serialize(missing), fingerprint);
             return 0;
         }
         catch (Exception exception)
@@ -100,11 +107,13 @@ internal static class Program
         using var stream = File.OpenRead(path);
         var digest = Convert.ToHexString(SHA256.HashData(stream));
         stream.Position = 0;
+        var sha512 = Convert.ToHexString(SHA512.HashData(stream));
+        stream.Position = 0;
         using var reader = new PackageArchiveReader(stream);
         var identity = reader.GetIdentity();
         if (!PackageIdValidator.IsValidPackageId(identity.Id)) throw new InvalidDataException("Invalid package ID.");
         return new Package(path, identity.Id, identity.Version.ToNormalizedString(),
-            reader.NuspecReader.GetRepositoryMetadata()?.Commit, digest, reader.GetContentHash(default));
+            reader.NuspecReader.GetRepositoryMetadata()?.Commit, digest, sha512, reader.GetContentHash(default));
     }
 
     private static async Task<T> RetryAsync<T>(Func<Task<T>> operation, bool final = false)
@@ -155,10 +164,10 @@ internal static class Program
         finally { File.Delete(temp); }
     }
 
-    private sealed record Package(string Path, string Id, string Version, string? Commit, string Sha256, string ContentHash);
+    private sealed record Package(string Path, string Id, string Version, string? Commit, string Sha256, string Sha512, string ContentHash);
     private enum State { Absent, Identical, Conflicting, Indeterminate }
 
-    private static void WriteOutputs(int packageCount, int newPackageCount, int identicalPackageCount, string missing)
+    private static void WriteOutputs(int packageCount, int newPackageCount, int identicalPackageCount, string missing, string fingerprint)
     {
         var outputPath = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
         if (string.IsNullOrWhiteSpace(outputPath))
@@ -166,7 +175,7 @@ internal static class Program
             throw new InvalidDataException("GITHUB_OUTPUT is not available; validation must run from a GitHub Action.");
         }
 
-        var output = new StringBuilder().AppendLine($"missing={missing}")
+        var output = new StringBuilder().AppendLine($"missing={missing}").AppendLine($"manifest={fingerprint}")
             .AppendLine($"package-count={packageCount}")
             .AppendLine($"new-package-count={newPackageCount}")
             .AppendLine($"identical-package-count={identicalPackageCount}")

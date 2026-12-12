@@ -73,3 +73,4 @@ This project is licensed under the MIT License - see the [LICENSE](../LICENSE) f
 
 > [!TIP]
 > To learn more about the Codebelt experience and offerings, visit our [organization page](https://github.com/codebeltnet) on GitHub.
+Pass the manifest output as expected-manifest after approval. It binds sorted package IDs, normalized versions and the SHA-512 of each original file, independently of the transport digest.

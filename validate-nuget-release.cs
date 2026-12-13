@@ -68,6 +68,11 @@ internal static class Program
                     report.Problems.Add($"{package.FileName} declares repository commit '{package.Commit ?? "(none)"}'; expected {expectedCommitSha}.");
                 }
             }
+            // One package ID and version identifies one immutable package, so a second archive for it is ambiguous.
+            foreach (var duplicate in packages.GroupBy(package => package.Id, StringComparer.OrdinalIgnoreCase).Where(group => group.Count() > 1))
+            {
+                report.Problems.Add($"Package ID {duplicate.Key} appears in more than one archive: {string.Join(", ", duplicate.Select(package => package.FileName))}.");
+            }
             if (expectedPackageIds.Count > 0)
             {
                 var actualPackageIds = packages.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);

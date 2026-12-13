@@ -91,6 +91,8 @@ try {
     New-FixturePackage -Id $fixtureId -Version $publishedVersion -Commit $commit -Directory "$fixtures/nested/packages"
     New-FixturePackage -Id $fixtureId -Version '13.0.1' -Commit $commit -Directory "$fixtures/version"
     New-FixturePackage -Id $publishedId -Version $publishedVersion -Commit $commit -Directory "$fixtures/conflict"
+    New-FixturePackage -Id $fixtureId -Version $publishedVersion -Commit $commit -Directory "$fixtures/duplicate"
+    Copy-Item "$fixtures/duplicate/$fixtureId.$publishedVersion.nupkg" "$fixtures/duplicate/$($fixtureId.ToUpperInvariant()).$publishedVersion.copy.nupkg"
 
     Invoke-Scenario -Name 'valid unpublished package' -Directory "$fixtures/unpublished" -ExpectedCommitSha $commit -ExpectedPackageIds $fixtureId -ShouldPass $true -ExpectedText "$fixtureId $publishedVersion`: Unpublished"
     Invoke-Scenario -Name 'unsigned local package matching the repository-signed nuget.org package' -Directory "$fixtures/republish" -ShouldPass $true -ExpectedText "$publishedId $publishedVersion`: Identical"
@@ -101,6 +103,7 @@ try {
     Invoke-Scenario -Name 'malformed expected commit SHA' -Directory "$fixtures/unpublished" -ExpectedCommitSha 'main' -ShouldPass $false -ExpectedText 'not a full 40-character Git commit SHA'
     Invoke-Scenario -Name 'missing expected package ID' -Directory "$fixtures/unpublished" -ExpectedPackageIds "$fixtureId,$publishedId" -ShouldPass $false -ExpectedText "Missing expected package IDs: $publishedId"
     Invoke-Scenario -Name 'unexpected package ID' -Directory "$fixtures/partial" -ExpectedPackageIds $publishedId -ShouldPass $false -ExpectedText "Unexpected package IDs: $fixtureId"
+    Invoke-Scenario -Name 'duplicate package ID' -Directory "$fixtures/duplicate" -ShouldPass $false -ExpectedText "Package ID $fixtureId appears in more than one archive"
     Invoke-Scenario -Name 'empty package directory' -Directory "$fixtures/empty" -ShouldPass $false -ExpectedText 'No NuGet packages were found'
     Invoke-Scenario -Name 'packages below the package directory' -Directory "$fixtures/nested" -ShouldPass $false -ExpectedText 'No NuGet packages were found'
     Invoke-Scenario -Name 'unreachable nuget.org' -Directory "$fixtures/unpublished" -Proxy 'http://127.0.0.1:9' -ShouldPass $false -ExpectedText '::error::'

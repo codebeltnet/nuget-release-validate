@@ -13,6 +13,7 @@ internal static class Program
     private static readonly Regex SemVerPattern = new(
         @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?$",
         RegexOptions.CultureInvariant);
+    private static readonly Regex CommitShaPattern = new("^[0-9a-fA-F]{40}$", RegexOptions.CultureInvariant);
     private static readonly HttpClient HttpClient = CreateHttpClient();
 
     private static async Task<int> Main(string[] args)
@@ -27,9 +28,17 @@ internal static class Program
 
             var packageDirectory = Path.GetFullPath(args[0]);
             var releaseVersion = args[1];
+            var expectedCommitSha = Environment.GetEnvironmentVariable("EXPECTED_COMMIT_SHA")?.Trim() ?? "";
+            var expectedPackageIds = (Environment.GetEnvironmentVariable("EXPECTED_PACKAGE_IDS") ?? "")
+                .Split([',', '\n', '\r'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!SemVerPattern.IsMatch(releaseVersion))
             {
                 throw new InvalidDataException($"Release version '{releaseVersion}' is not a supported SemVer value.");
+            }
+            if (expectedCommitSha.Length > 0 && !CommitShaPattern.IsMatch(expectedCommitSha))
+            {
+                throw new InvalidDataException($"Expected commit SHA '{expectedCommitSha}' is not a full 40-character Git commit SHA.");
             }
             if (!Directory.Exists(packageDirectory))
             {
@@ -46,12 +55,31 @@ internal static class Program
             }
 
             report.ActualCount = packages.Length;
+            report.ExpectedCount = expectedPackageIds.Count > 0 ? expectedPackageIds.Count : null;
             var expectedVersion = NuGetVersion.Parse(releaseVersion);
             foreach (var package in packages)
             {
                 if (!package.Version.Equals(expectedVersion))
                 {
                     report.Problems.Add($"{package.FileName} declares version {package.Version}; expected {releaseVersion}.");
+                }
+                if (expectedCommitSha.Length > 0 && !string.Equals(package.Commit, expectedCommitSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    report.Problems.Add($"{package.FileName} declares repository commit '{package.Commit ?? "(none)"}'; expected {expectedCommitSha}.");
+                }
+            }
+            if (expectedPackageIds.Count > 0)
+            {
+                var actualPackageIds = packages.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                report.Missing = expectedPackageIds.Except(actualPackageIds, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                report.Unexpected = actualPackageIds.Except(expectedPackageIds, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (report.Missing.Length > 0)
+                {
+                    report.Problems.Add($"Missing expected package IDs: {string.Join(", ", report.Missing)}.");
+                }
+                if (report.Unexpected.Length > 0)
+                {
+                    report.Problems.Add($"Unexpected package IDs: {string.Join(", ", report.Unexpected)}.");
                 }
             }
             if (report.Problems.Count > 0)

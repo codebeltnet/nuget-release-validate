@@ -7,6 +7,14 @@ inputs:
   version:
     description: Human-selected SemVer release version without the v prefix.
     required: true
+  expected-commit-sha:
+    description: Optional full Git commit SHA of the release. Every package must declare it as its nuspec repository commit.
+    required: false
+    default: ''
+  expected-package-ids:
+    description: Optional comma- or newline-separated NuGet package IDs the release must contain, no more and no less.
+    required: false
+    default: ''
 outputs:
   package-count:
     description: Number of packages validated.
@@ -65,6 +73,8 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         PACKAGE_DIRECTORY: ${{ inputs.package-directory }}
         RELEASE_VERSION: ${{ inputs.version }}
+        EXPECTED_COMMIT_SHA: ${{ inputs.expected-commit-sha }}
+        EXPECTED_PACKAGE_IDS: ${{ inputs.expected-package-ids }}
       run: |
         Push-Location $env:ACTION_PATH
         try {

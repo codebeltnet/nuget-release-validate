@@ -110,3 +110,6 @@ finally {
     Remove-Item Env:EXPECTED_COMMIT_SHA, Env:EXPECTED_PACKAGE_IDS, Env:HTTPS_PROXY -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root -Recurse -Force
 }
+
+# Scenarios throw on failure; the last expected native failure must not become this script's exit code.
+exit 0

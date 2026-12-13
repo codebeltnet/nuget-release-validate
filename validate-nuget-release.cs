@@ -13,6 +13,7 @@ internal static class Program
     private static readonly Regex SemVerPattern = new(
         @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?$",
         RegexOptions.CultureInvariant);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
     private static readonly Regex CommitShaPattern = new("^[0-9a-fA-F]{40}$", RegexOptions.CultureInvariant);
     private static readonly HttpClient HttpClient = CreateHttpClient();
 
@@ -162,24 +163,35 @@ internal static class Program
         var id = package.Id.ToLowerInvariant();
         var version = package.Version.ToNormalizedString().ToLowerInvariant();
         var uri = new Uri($"{NuGetFlatContainer}/{Uri.EscapeDataString(id)}/{Uri.EscapeDataString(version)}/{Uri.EscapeDataString($"{id}.{version}.nupkg")}");
-        using var response = await HttpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
-        if (response.StatusCode == HttpStatusCode.NotFound)
+        // HttpClient.Timeout ends when the headers arrive, so one deadline covers the request and the body download.
+        using var deadline = new CancellationTokenSource(DownloadTimeout);
+        try
         {
-            return PublicationState.Unpublished;
-        }
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new HttpRequestException(
-                $"nuget.org returned HTTP {(int)response.StatusCode} for {package.Id} {package.Version}; the publication state is unknown.");
-        }
+            using var response = await HttpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return PublicationState.Unpublished;
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException(
+                    $"nuget.org returned HTTP {(int)response.StatusCode} for {package.Id} {package.Version}; the publication state is unknown.");
+            }
 
-        using var remote = new MemoryStream();
-        await response.Content.CopyToAsync(remote);
-        remote.Position = 0;
-        using var reader = new PackageArchiveReader(remote);
-        return reader.GetContentHash(CancellationToken.None) == package.ContentHash
-            ? PublicationState.Identical
-            : PublicationState.Conflicting;
+            // A temporary file bounds memory when several large packages download at once, and is deleted on close.
+            using var remote = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
+            await response.Content.CopyToAsync(remote, deadline.Token);
+            remote.Position = 0;
+            using var reader = new PackageArchiveReader(remote);
+            return reader.GetContentHash(CancellationToken.None) == package.ContentHash
+                ? PublicationState.Identical
+                : PublicationState.Conflicting;
+        }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Downloading {package.Id} {package.Version} from nuget.org did not finish within {DownloadTimeout.TotalMinutes:N0} minutes; the publication state is unknown.");
+        }
     }
 
     private sealed record NuGetPackage(string FileName, string Id, NuGetVersion Version, string? Commit, string ContentHash);

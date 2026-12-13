@@ -4,6 +4,7 @@ $actionPath = Join-Path $PSScriptRoot '..\action.yml'
 $readmePath = Join-Path $PSScriptRoot '..\README.md'
 $actionText = Get-Content -LiteralPath $actionPath -Raw
 $readmeText = Get-Content -LiteralPath $readmePath -Raw
+$validatorText = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\validate-nuget-release.cs') -Raw
 
 function Assert-Contains {
   param(
@@ -39,5 +40,13 @@ Assert-DoesNotContain -Text $actionText -Unexpected 'install-dotnet:' -Message '
 Assert-DoesNotContain -Text $readmeText -Unexpected 'install-dotnet:' -Message 'The README must not document an install-dotnet input.'
 Assert-Contains -Text $readmeText -Expected 'requires the .NET 10 SDK or newer' -Message 'The README must document the external SDK prerequisite.'
 Assert-Contains -Text $readmeText -Expected 'fails immediately with an explicit diagnostic' -Message 'The README must describe the fail-fast prerequisite behavior.'
+
+Assert-Contains -Text $actionText -Expected 'EXPECTED_COMMIT_SHA: ${{ inputs.expected-commit-sha }}' -Message 'The action must forward the expected commit SHA.'
+Assert-Contains -Text $actionText -Expected 'EXPECTED_PACKAGE_IDS: ${{ inputs.expected-package-ids }}' -Message 'The action must forward the expected package IDs.'
+foreach ($output in 'package-count', 'new-package-count', 'identical-package-count') {
+  Assert-Contains -Text $actionText -Expected "  ${output}:" -Message 'The v1.0.0 outputs must remain available.'
+}
+Assert-Contains -Text $validatorText -Expected 'SearchOption.TopDirectoryOnly' -Message 'Only packages directly inside the package directory may be validated.'
+Assert-Contains -Text $validatorText -Expected 'GetContentHash' -Message 'Published content must be compared with the signature-independent content hash.'
 
 Write-Host 'NuGet release validator action contract passed.'

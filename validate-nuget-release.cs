@@ -1,11 +1,11 @@
+#:package NuGet.Packaging@8.0.1
+#:package System.Security.Cryptography.Pkcs@10.0.16
 using System.Net;
 using System.Net.Http.Headers;
-using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Xml;
-using System.Xml.Linq;
+using NuGet.Packaging;
+using NuGet.Versioning;
 
 internal static class Program
 {
@@ -13,10 +13,13 @@ internal static class Program
     private static readonly Regex SemVerPattern = new(
         @"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?$",
         RegexOptions.CultureInvariant);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
+    private static readonly Regex CommitShaPattern = new("^[0-9a-fA-F]{40}$", RegexOptions.CultureInvariant);
     private static readonly HttpClient HttpClient = CreateHttpClient();
 
     private static async Task<int> Main(string[] args)
     {
+        var report = new Report();
         try
         {
             if (args.Length != 2)
@@ -25,10 +28,18 @@ internal static class Program
             }
 
             var packageDirectory = Path.GetFullPath(args[0]);
-            var expectedVersion = args[1];
-            if (!SemVerPattern.IsMatch(expectedVersion))
+            var releaseVersion = args[1];
+            var expectedCommitSha = Environment.GetEnvironmentVariable("EXPECTED_COMMIT_SHA")?.Trim() ?? "";
+            var expectedPackageIds = (Environment.GetEnvironmentVariable("EXPECTED_PACKAGE_IDS") ?? "")
+                .Split([',', '\n', '\r'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!SemVerPattern.IsMatch(releaseVersion))
             {
-                throw new InvalidDataException($"Release version '{expectedVersion}' is not a supported SemVer value.");
+                throw new InvalidDataException($"Release version '{releaseVersion}' is not a supported SemVer value.");
+            }
+            if (expectedCommitSha.Length > 0 && !CommitShaPattern.IsMatch(expectedCommitSha))
+            {
+                throw new InvalidDataException($"Expected commit SHA '{expectedCommitSha}' is not a full 40-character Git commit SHA.");
             }
             if (!Directory.Exists(packageDirectory))
             {
@@ -37,44 +48,89 @@ internal static class Program
 
             var packages = Directory.EnumerateFiles(packageDirectory, "*.nupkg", SearchOption.TopDirectoryOnly)
                 .Order(StringComparer.Ordinal)
-                .Select(path => ReadPackage(path, expectedVersion))
+                .Select(ReadPackage)
                 .ToArray();
             if (packages.Length == 0)
             {
-                throw new InvalidDataException($"No NuGet packages were produced in '{packageDirectory}'.");
+                throw new InvalidDataException($"No NuGet packages were found in '{packageDirectory}'.");
+            }
+
+            report.ActualCount = packages.Length;
+            report.ExpectedCount = expectedPackageIds.Count > 0 ? expectedPackageIds.Count : null;
+            var expectedVersion = NuGetVersion.Parse(releaseVersion);
+            foreach (var package in packages)
+            {
+                if (!package.Version.Equals(expectedVersion))
+                {
+                    report.Problems.Add($"{package.FileName} declares version {package.Version}; expected {releaseVersion}.");
+                }
+                if (expectedCommitSha.Length > 0 && !string.Equals(package.Commit, expectedCommitSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    report.Problems.Add($"{package.FileName} declares repository commit '{package.Commit ?? "(none)"}'; expected {expectedCommitSha}.");
+                }
+            }
+            // One package ID and version identifies one immutable package, so a second archive for it is ambiguous.
+            foreach (var duplicate in packages.GroupBy(package => package.Id, StringComparer.OrdinalIgnoreCase).Where(group => group.Count() > 1))
+            {
+                report.Problems.Add($"Package ID {duplicate.Key} appears in more than one archive: {string.Join(", ", duplicate.Select(package => package.FileName))}.");
+            }
+            if (expectedPackageIds.Count > 0)
+            {
+                var actualPackageIds = packages.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                report.Missing = expectedPackageIds.Except(actualPackageIds, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                report.Unexpected = actualPackageIds.Except(expectedPackageIds, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+                if (report.Missing.Length > 0)
+                {
+                    report.Problems.Add($"Missing expected package IDs: {string.Join(", ", report.Missing)}.");
+                }
+                if (report.Unexpected.Length > 0)
+                {
+                    report.Problems.Add($"Unexpected package IDs: {string.Join(", ", report.Unexpected)}.");
+                }
+            }
+            if (report.Problems.Count > 0)
+            {
+                return report.Fail();
             }
 
             using var concurrencyGate = new SemaphoreSlim(8);
-            var results = await Task.WhenAll(packages.Select(async package =>
+            var states = await Task.WhenAll(packages.Select(async package =>
             {
                 await concurrencyGate.WaitAsync();
                 try
                 {
-                    return await CheckExistingPackageAsync(package);
+                    return await GetPublicationStateAsync(package);
                 }
                 finally
                 {
                     concurrencyGate.Release();
                 }
             }));
+            for (var i = 0; i < packages.Length; i++)
+            {
+                Console.WriteLine($"{packages[i].Id} {packages[i].Version}: {states[i]}");
+                if (states[i] == PublicationState.Conflicting)
+                {
+                    report.Problems.Add(
+                        $"nuget.org already contains {packages[i].Id} {packages[i].Version} with different content. " +
+                        "Published versions are immutable; release a new version instead.");
+                }
+            }
+            if (report.Problems.Count > 0)
+            {
+                return report.Fail();
+            }
 
-            var identical = results.Count(result => result.State == PackageState.Identical);
-            var newPackages = results.Length - identical;
-            WriteOutputs(results.Length, newPackages, identical);
-
-            Console.WriteLine(
-                $"Validated {results.Length} package(s): {newPackages} new and {identical} already published with matching SHA-512.");
-            return 0;
+            report.Identical = states.Count(state => state == PublicationState.Identical);
+            report.Unpublished = states.Count(state => state == PublicationState.Unpublished);
+            report.WriteOutputs();
+            return report.Pass();
         }
         catch (Exception exception)
         {
-            var message = exception.Message
-                .Replace("%", "%25", StringComparison.Ordinal)
-                .Replace("\r", "%0D", StringComparison.Ordinal)
-                .Replace("\n", "%0A", StringComparison.Ordinal);
-            Console.Error.WriteLine($"::error::{message}");
+            report.Problems.Add(exception.Message);
             Console.Error.WriteLine(exception);
-            return 1;
+            return report.Fail();
         }
     }
 
@@ -82,122 +138,161 @@ internal static class Program
     {
         var client = new HttpClient
         {
-            Timeout = TimeSpan.FromSeconds(30)
+            Timeout = TimeSpan.FromSeconds(100)
         };
         client.DefaultRequestHeaders.UserAgent.Add(
-            new ProductInfoHeaderValue("Codebelt-NuGet-Release-Validation", "1.0"));
+            new ProductInfoHeaderValue("Codebelt-NuGet-Release-Validation", "1.1"));
         return client;
     }
 
-    private static NuGetPackage ReadPackage(string path, string expectedVersion)
+    private static NuGetPackage ReadPackage(string path)
     {
-        using var packageStream = File.OpenRead(path);
-        using var archive = new ZipArchive(packageStream, ZipArchiveMode.Read);
-        var nuspecEntries = archive.Entries
-            .Where(entry =>
-                entry.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)
-                && !entry.FullName.Contains('/', StringComparison.Ordinal)
-                && !entry.FullName.Contains('\\', StringComparison.Ordinal))
-            .ToArray();
-        if (nuspecEntries.Length != 1)
-        {
-            throw new InvalidDataException(
-                $"'{Path.GetFileName(path)}' must contain exactly one root nuspec; found {nuspecEntries.Length}.");
-        }
-
-        using var nuspecStream = nuspecEntries[0].Open();
-        using var reader = XmlReader.Create(nuspecStream, new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = null
-        });
-        var document = XDocument.Load(reader);
-        var metadata = document.Root?.Elements().FirstOrDefault(element => element.Name.LocalName == "metadata");
-        if (metadata is null)
-        {
-            throw new InvalidDataException($"'{Path.GetFileName(path)}' has no nuspec metadata element.");
-        }
-
-        var packageId = metadata.Elements().FirstOrDefault(element => element.Name.LocalName == "id")?.Value.Trim();
-        var packageVersion = metadata.Elements().FirstOrDefault(element => element.Name.LocalName == "version")?.Value.Trim();
-        if (string.IsNullOrWhiteSpace(packageId) || packageVersion != expectedVersion)
-        {
-            throw new InvalidDataException(
-                $"'{Path.GetFileName(path)}' declares id={packageId ?? "(missing)"}, version={packageVersion ?? "(missing)"}; " +
-                $"expected version {expectedVersion}.");
-        }
-
-        packageStream.Position = 0;
-        var packageHash = Convert.ToBase64String(SHA512.HashData(packageStream));
-        return new NuGetPackage(path, packageId, packageVersion, packageHash);
+        using var reader = new PackageArchiveReader(path);
+        var identity = reader.GetIdentity();
+        return new NuGetPackage(
+            Path.GetFileName(path),
+            identity.Id,
+            identity.Version,
+            reader.NuspecReader.GetRepositoryMetadata()?.Commit is { Length: > 0 } commit ? commit : null,
+            reader.GetContentHash(CancellationToken.None));
     }
 
-    private static async Task<PackageResult> CheckExistingPackageAsync(NuGetPackage package)
+    // Repository signing adds a signature entry, so compare the signature-independent content hash, never the archive bytes.
+    private static async Task<PublicationState> GetPublicationStateAsync(NuGetPackage package)
     {
-        var normalizedId = Uri.EscapeDataString(package.Id.ToLowerInvariant());
-        var normalizedVersion = Uri.EscapeDataString(package.Version.ToLowerInvariant());
-        var fileName = $"{normalizedId}.{normalizedVersion}.nupkg.sha512";
-        var uri = new Uri($"{NuGetFlatContainer}/{normalizedId}/{normalizedVersion}/{fileName}");
+        var id = package.Id.ToLowerInvariant();
+        var version = package.Version.ToNormalizedString().ToLowerInvariant();
+        var uri = new Uri($"{NuGetFlatContainer}/{Uri.EscapeDataString(id)}/{Uri.EscapeDataString(version)}/{Uri.EscapeDataString($"{id}.{version}.nupkg")}");
+        // HttpClient.Timeout ends when the headers arrive, so one deadline covers the request and the body download.
+        using var deadline = new CancellationTokenSource(DownloadTimeout);
+        try
+        {
+            using var response = await HttpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return PublicationState.Unpublished;
+            }
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException(
+                    $"nuget.org returned HTTP {(int)response.StatusCode} for {package.Id} {package.Version}; the publication state is unknown.");
+            }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        using var response = await HttpClient.SendAsync(request);
-        if (response.StatusCode == HttpStatusCode.NotFound)
-        {
-            return new PackageResult(package.Path, PackageState.New);
+            // A temporary file bounds memory when several large packages download at once, and is deleted on close.
+            using var remote = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
+            await response.Content.CopyToAsync(remote, deadline.Token);
+            remote.Position = 0;
+            using var reader = new PackageArchiveReader(remote);
+            return reader.GetContentHash(CancellationToken.None) == package.ContentHash
+                ? PublicationState.Identical
+                : PublicationState.Conflicting;
         }
-        if (!response.IsSuccessStatusCode)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            throw new HttpRequestException(
-                $"NuGet returned HTTP {(int)response.StatusCode} while checking {package.Id} {package.Version}.");
+            throw new TimeoutException(
+                $"Downloading {package.Id} {package.Version} from nuget.org did not finish within {DownloadTimeout.TotalMinutes:N0} minutes; the publication state is unknown.");
         }
-
-        var existingHash = (await response.Content.ReadAsStringAsync()).Trim();
-        if (!string.Equals(existingHash, package.Sha512, StringComparison.Ordinal))
-        {
-            throw new InvalidDataException(
-                $"NuGet already contains {package.Id} {package.Version} with different SHA-512 content. " +
-                "The existing version cannot be replaced; select a new version or recover the original release run.");
-        }
-        return new PackageResult(package.Path, PackageState.Identical);
     }
 
-    private static void WriteOutputs(int packageCount, int newPackageCount, int identicalPackageCount)
+    private sealed record NuGetPackage(string FileName, string Id, NuGetVersion Version, string? Commit, string ContentHash);
+
+    private enum PublicationState
     {
-        var outputPath = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
-        if (string.IsNullOrWhiteSpace(outputPath))
+        Unpublished,
+        Identical,
+        Conflicting
+    }
+
+    private sealed class Report
+    {
+        public List<string> Problems { get; } = [];
+
+        public int? ExpectedCount { get; set; }
+
+        public int ActualCount { get; set; }
+
+        public int Unpublished { get; set; }
+
+        public int Identical { get; set; }
+
+        public string[] Missing { get; set; } = [];
+
+        public string[] Unexpected { get; set; } = [];
+
+        public int Pass()
         {
-            throw new InvalidDataException("GITHUB_OUTPUT is not available; validation must run from a GitHub Action.");
+            Console.WriteLine($"Validated {ActualCount} package(s): {Unpublished} unpublished and {Identical} already published with identical content.");
+            WriteSummary(true);
+            return 0;
         }
 
-        var output = new StringBuilder()
-            .AppendLine($"package-count={packageCount}")
-            .AppendLine($"new-package-count={newPackageCount}")
-            .AppendLine($"identical-package-count={identicalPackageCount}")
-            .ToString();
-        File.AppendAllText(outputPath, output, new UTF8Encoding(false));
-
-        var summaryPath = Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY");
-        if (!string.IsNullOrWhiteSpace(summaryPath))
+        public int Fail()
         {
+            foreach (var problem in Problems)
+            {
+                Console.Error.WriteLine($"::error::{Escape(problem)}");
+            }
+            WriteSummary(false);
+            return 1;
+        }
+
+        public void WriteOutputs()
+        {
+            var outputPath = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                throw new InvalidDataException("GITHUB_OUTPUT is not available; validation must run from a GitHub Action.");
+            }
+
+            File.AppendAllText(outputPath, new StringBuilder()
+                .AppendLine($"package-count={ActualCount}")
+                .AppendLine($"new-package-count={Unpublished}")
+                .AppendLine($"identical-package-count={Identical}")
+                .ToString(), new UTF8Encoding(false));
+        }
+
+        private void WriteSummary(bool passed)
+        {
+            var summaryPath = Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY");
+            if (string.IsNullOrWhiteSpace(summaryPath))
+            {
+                return;
+            }
+
             var summary = new StringBuilder()
-                .AppendLine("## Validate NuGet Release Packages from Codebelt")
+                .AppendLine("## NuGet release validation")
                 .AppendLine()
-                .AppendLine($"- Packages validated: {packageCount}")
-                .AppendLine($"- New package versions: {newPackageCount}")
-                .AppendLine($"- Identical existing package versions: {identicalPackageCount}")
-                .AppendLine()
-                .ToString();
-            File.AppendAllText(summaryPath, summary, new UTF8Encoding(false));
+                .AppendLine($"- Outcome: {(passed ? "passed" : "failed")}");
+            if (ExpectedCount is not null)
+            {
+                summary.AppendLine($"- Expected packages: {ExpectedCount}");
+            }
+            summary.AppendLine($"- Actual packages: {ActualCount}");
+            if (passed)
+            {
+                summary.AppendLine($"- Unpublished: {Unpublished}; already published with identical content: {Identical}");
+            }
+            if (Missing.Length > 0)
+            {
+                summary.AppendLine($"- Missing: {string.Join(", ", Missing)}");
+            }
+            if (Unexpected.Length > 0)
+            {
+                summary.AppendLine($"- Unexpected: {string.Join(", ", Unexpected)}");
+            }
+            foreach (var problem in Problems.Where(problem => !problem.StartsWith("Missing expected", StringComparison.Ordinal) && !problem.StartsWith("Unexpected package", StringComparison.Ordinal)))
+            {
+                summary.AppendLine($"- {problem}");
+            }
+            File.AppendAllText(summaryPath, summary.AppendLine().ToString(), new UTF8Encoding(false));
         }
-    }
 
-    private sealed record NuGetPackage(string Path, string Id, string Version, string Sha512);
-
-    private sealed record PackageResult(string Path, PackageState State);
-
-    private enum PackageState
-    {
-        New,
-        Identical
+        private static string Escape(string value)
+        {
+            return value
+                .Replace("%", "%25", StringComparison.Ordinal)
+                .Replace("\r", "%0D", StringComparison.Ordinal)
+                .Replace("\n", "%0A", StringComparison.Ordinal);
+        }
     }
 }

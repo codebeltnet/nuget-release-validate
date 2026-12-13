@@ -1,5 +1,5 @@
 name: Validate NuGet Release Packages from Codebelt
-description: An opinionated action that validates packed NuGet versions and confirms that any existing package bytes on nuget.org are identical.
+description: An opinionated action that validates packed NuGet release packages and confirms that any version already on nuget.org has identical content.
 inputs:
   package-directory:
     description: Directory containing the packed .nupkg files.
@@ -15,7 +15,7 @@ outputs:
     description: Number of package versions not yet present on NuGet.
     value: ${{ steps.validate.outputs.new-package-count }}
   identical-package-count:
-    description: Number of already-published package versions with matching SHA-512 content.
+    description: Number of already-published package versions with identical content.
     value: ${{ steps.validate.outputs.identical-package-count }}
 runs:
   using: composite

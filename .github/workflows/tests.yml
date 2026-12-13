@@ -1,0 +1,63 @@
+name: Tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    name: Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Verify action contracts
+        shell: pwsh
+        run: ./tests/Test-ActionContract.ps1
+
+  validation:
+    name: Validation (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Verify validation against nuget.org
+        shell: pwsh
+        run: ./tests/Test-Validation.ps1
+
+  compatibility:
+    name: Existing consumer contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install .NET
+        uses: codebeltnet/install-dotnet@v3
+      - name: Create an unpublished fixture package
+        shell: pwsh
+        run: |
+          $content = New-Item -ItemType Directory "$env:RUNNER_TEMP/content"
+          '<?xml version="1.0"?><package><metadata><id>Codebelt.Extensions.Xunit.ValidationFixture</id><version>0.0.1-compatibility</version><authors>Codebelt</authors><description>Validation fixture.</description></metadata></package>' |
+            Set-Content "$content/Codebelt.Extensions.Xunit.ValidationFixture.nuspec"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/packages" | Out-Null
+          [IO.Compression.ZipFile]::CreateFromDirectory($content, "$env:RUNNER_TEMP/packages/fixture.nupkg")
+      - id: validate
+        name: Validate with the v1.0.0 inputs only
+        uses: ./
+        with:
+          package-directory: ${{ runner.temp }}/packages
+          version: 0.0.1-compatibility
+      - name: Verify the v1.0.0 outputs
+        shell: pwsh
+        env:
+          PACKAGES: ${{ steps.validate.outputs.package-count }}
+          NEW: ${{ steps.validate.outputs.new-package-count }}
+          IDENTICAL: ${{ steps.validate.outputs.identical-package-count }}
+        run: |
+          if ("$env:PACKAGES/$env:NEW/$env:IDENTICAL" -ne '1/1/0') { throw "Unexpected outputs: $env:PACKAGES/$env:NEW/$env:IDENTICAL" }
